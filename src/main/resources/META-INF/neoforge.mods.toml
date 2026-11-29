@@ -29,3 +29,6 @@ type = "optional"
 versionRange = "[19.25,20)"
 ordering = "AFTER"
 side = "CLIENT"
+
+[[mixins]]
+config = "jei_trade.mixins.json"

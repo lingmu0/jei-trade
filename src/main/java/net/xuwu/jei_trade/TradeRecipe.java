@@ -146,6 +146,15 @@ public final class TradeRecipe {
                 base.demand, base.specialPrice, base.rewardExp, base.details);
     }
 
+    TradeRecipe withoutWandererTier() {
+        if (level == 0 || entityType == null || !"minecraft".equals(entityType.getNamespace())
+                || !"wandering_trader".equals(entityType.getPath())) return this;
+        return new TradeRecipe(entityType, profession, workstations, 0,
+                buyAVariants, buyBVariants, resultVariants,
+                buyAMin, buyAMax, buyBMin, buyBMax, resultMin, resultMax,
+                uses, maxUses, xp, priceMultiplier, demand, specialPrice, rewardExp, details);
+    }
+
     public static TradeRecipe merge(TradeRecipe left, TradeRecipe right) {
         if (!left.fingerprint().equals(right.fingerprint())) return left;
         List<ItemStack> buyAVariants = union(left.buyAVariants, right.buyAVariants);

@@ -16,10 +16,10 @@ final class TradeServerCatalog {
     synchronized boolean addAll(List<TradeRecipe> recipes) {
         boolean changed = false;
         for (TradeRecipe recipe : recipes) {
-            if (entries.size() >= Config.MAX_CATALOG_ENTRIES.get()) break;
             TradeRecipe previous = entries.get(recipe.fingerprint());
+            if (previous == null && entries.size() >= Config.MAX_CATALOG_ENTRIES.get()) continue;
             TradeRecipe merged = previous == null ? recipe : TradeRecipe.merge(previous, recipe);
-            changed |= previous == null || !previous.variantsFingerprint().equals(merged.variantsFingerprint());
+            changed |= merged != previous;
             entries.put(recipe.fingerprint(), merged);
         }
         return changed;

@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "net.xuwu.jei_trade.mixin",
+  "mixins": [
+    "TradePreviewMapMixin",
+    "VillagerPreviewMixin",
+    "WanderingTraderPreviewMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
