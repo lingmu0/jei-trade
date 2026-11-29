@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "net.xuwu.jei_trade.mixin",
+  "mixins": [
+    "TradePreviewMapMixin",
+    "TradeSetPreviewMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

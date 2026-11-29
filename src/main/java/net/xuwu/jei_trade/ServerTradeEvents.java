@@ -17,6 +17,8 @@ import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 
+import net.neoforged.neoforge.event.tick.ServerTickEvent;
+
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
@@ -25,7 +27,6 @@ import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -40,11 +41,7 @@ public final class ServerTradeEvents {
         thread.setDaemon(true);
         return thread;
     });
-    private static final ExecutorService SAMPLE_WORKER = Executors.newSingleThreadExecutor(task -> {
-        Thread thread = new Thread(task, "JEI Trade catalog sampling");
-        thread.setDaemon(true);
-        return thread;
-    });
+
     private ServerTradeEvents() {
     }
 
@@ -82,7 +79,7 @@ public final class ServerTradeEvents {
     }
 
     private static void finishCacheLoad(MinecraftServer server, long revision, Path cachePath,
-                                        Optional<List<TradeRecipe>> cached, Throwable error) {
+                                        Optional<TradeCatalogCache.CachedCatalog> cached, Throwable error) {
         if (!isCurrent(server, revision)) return;
         if (error != null) {
             setStatus(server, "cache load failed; building normal catalog");
@@ -100,9 +97,13 @@ public final class ServerTradeEvents {
 
         TradeServerCatalog catalog = catalog(server);
         List<TradeRecipe> observedBeforeLoad = catalog.snapshot();
-        catalog.replace(cached.get());
+        catalog.replace(cached.get().recipes());
         catalog.addAll(observedBeforeLoad);
         syncAll(server, catalog.snapshot());
+        if (cached.get().needsDiscoveryRefresh()) {
+            startBuild(server, new BuildJob(null, revision, false, true, catalog.snapshot()));
+            return;
+        }
         setStatus(server, "loaded " + catalog.snapshot().size() + " entries from cache");
         Jei_trade.LOGGER.info("Loaded {} synchronized trade entries from {}",
                 catalog.snapshot().size(), cachePath);
@@ -127,21 +128,21 @@ public final class ServerTradeEvents {
         removeBuilder(server, job);
         TradeServerCatalog catalog = catalog(server);
         catalog.replace(recipes == null ? List.of() : recipes);
-        catalog.addAll(job.observed);
+        catalog.addAll(job.preserved.snapshot());
         List<TradeRecipe> synchronizedRecipes = catalog.snapshot();
         syncAll(server, synchronizedRecipes);
-        String mode = job.extended ? "extended real-entity" : "normal datapack/100-entity-sample";
+        String mode = job.extended ? "extended" : "normal";
         setStatus(server, "saving " + synchronizedRecipes.size() + " " + mode + " entries");
         if (job.source != null) {
             job.source.sendSuccess(() -> Component.literal("JEI Trade " + mode
                     + " catalog build completed with " + synchronizedRecipes.size()
-                    + (job.extended ? " entries; saving cache in the background." : " entries.")), true);
+                    + (job.savesCache() ? " entries; saving cache in the background." : " entries.")), true);
         }
 
-        if (!job.extended) {
+        if (!job.savesCache()) {
             setStatus(server, "ready: " + synchronizedRecipes.size()
                     + " normal entries; run /jeitrade rebuild to cache 100 custom samples");
-            Jei_trade.LOGGER.info("Normal datapack/100-entity-sample catalog is ready with {} entries; it was not cached",
+            Jei_trade.LOGGER.info("Trade catalog is ready with {} entries; it was not cached",
                     synchronizedRecipes.size());
             return;
         }
@@ -185,8 +186,7 @@ public final class ServerTradeEvents {
     public static void onServerStopping(ServerStoppingEvent event) {
         MinecraftServer server = event.getServer();
         synchronized (ServerTradeEvents.class) {
-            BuildJob job = BUILDERS.remove(server);
-            if (job != null && job.future != null) job.future.cancel(true);
+            BUILDERS.remove(server);
             CATALOGS.remove(server);
             REVISIONS.remove(server);
             STATUS.remove(server);
@@ -222,7 +222,7 @@ public final class ServerTradeEvents {
                 observed.add(TradeRecipe.fromOffer(entityId, professionId, workstations, level, offer));
             }
             BuildJob activeBuild = builder(player.level().getServer());
-            if (activeBuild != null) activeBuild.observed.addAll(observed);
+            if (activeBuild != null) activeBuild.preserved.addAll(observed);
             if (catalog.addAll(observed)) {
                 syncAll(player.level().getServer(), catalog.snapshot());
                 cacheObservedTrades(player.level().getServer(), observed);
@@ -265,87 +265,47 @@ public final class ServerTradeEvents {
                 return 0;
             }
             long revision = nextRevisionLocked(server);
-            BuildJob job = new BuildJob(source, revision, true);
-            BUILDERS.put(server, job);
-            STATUS.put(server, "rebuilding with real entities in background (100 samples)");
-            launchBuild(server, job);
+            startBuild(server, new BuildJob(source, revision, true, false, List.of()));
         }
-        source.sendSuccess(() -> Component.literal("Started JEI Trade extended 100-sample rebuild. "
-                + "Sampling uses short server-thread slices; orchestration runs in the background."), true);
+        source.sendSuccess(() -> Component.literal(
+                "Started JEI Trade rebuild. Merchant sampling runs in short server tick slices."), true);
         return 1;
     }
 
     private static void startNormalBuild(MinecraftServer server, long revision) {
-        synchronized (ServerTradeEvents.class) {
-            if (!isCurrent(server, revision) || BUILDERS.containsKey(server)) return;
-            BuildJob job = new BuildJob(null, revision, false);
-            BUILDERS.put(server, job);
-            STATUS.put(server, "building datapack catalog through background sampling bridge");
-            launchBuild(server, job);
-        }
-        Jei_trade.LOGGER.info("Started normal datapack/100-entity-sample trade catalog discovery in background");
+        startBuild(server, new BuildJob(null, revision, false, false, catalog(server).snapshot()));
     }
 
-    private static void launchBuild(MinecraftServer server, BuildJob job) {
-        CompletableFuture<List<TradeRecipe>> future = CompletableFuture.supplyAsync(
-                () -> buildCatalog(server, job.extended), SAMPLE_WORKER);
-        job.future = future;
-        future.whenComplete((recipes, error) -> {
-            if (!isCurrent(server, job.revision)) return;
-            server.execute(() -> finishBuild(server, job, recipes, error));
-        });
+    private static synchronized void startBuild(MinecraftServer server, BuildJob job) {
+        if (!isCurrent(server, job.revision) || BUILDERS.containsKey(server)) return;
+        BUILDERS.put(server, job);
+        STATUS.put(server, job.upgradingCache ? "refreshing legacy trade cache" : "building trade catalog");
     }
 
-    private static List<TradeRecipe> buildCatalog(MinecraftServer server, boolean extended) {
-        return buildCatalogThroughServerThread(server, extended);
-    }
+    @SubscribeEvent
+    public static void onServerTick(ServerTickEvent.Post event) {
+        MinecraftServer server = event.getServer();
+        BuildJob job = builder(server);
+        if (job == null || !isCurrent(server, job.revision)) return;
 
-    /**
-     * Loot contexts and merchant callbacks can read mutable world state. Keep orchestration on
-     * the worker and execute Minecraft sampling in short slices on the server thread.
-     */
-    private static List<TradeRecipe> buildCatalogThroughServerThread(MinecraftServer server,
-                                                                       boolean extended) {
-        CompletableFuture<TradeCatalogBuilder.Session> created = new CompletableFuture<>();
-        server.execute(() -> {
-            try {
-                created.complete(extended
-                        ? TradeCatalogBuilder.extendedSession(server.overworld())
-                        : TradeCatalogBuilder.session(server.overworld()));
-            } catch (Throwable error) {
-                created.completeExceptionally(error);
-            }
-        });
-        TradeCatalogBuilder.Session session = await(created);
-        long budgetNanos = Math.max(1L, Config.REBUILD_BUDGET_MICROS.get()) * 1_000L;
-        while (true) {
-            if (!server.isRunning() || Thread.currentThread().isInterrupted()) {
-                throw new CompletionException(new java.util.concurrent.CancellationException(
-                        "Minecraft server stopped during trade sampling"));
-            }
-            CompletableFuture<Boolean> step = new CompletableFuture<>();
-            server.execute(() -> {
-                try {
-                    step.complete(session.advance(budgetNanos));
-                } catch (Throwable error) {
-                    step.completeExceptionally(error);
-                }
-            });
-            if (await(step)) return session.snapshot();
-        }
-    }
-
-    private static <T> T await(CompletableFuture<T> future) {
+        List<TradeRecipe> recipes;
         try {
-            return future.get();
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
-            throw new CompletionException(error);
-        } catch (ExecutionException error) {
-            Throwable cause = error.getCause() == null ? error : error.getCause();
-            throw cause instanceof CompletionException completion ? completion
-                    : new CompletionException(cause);
+            if (job.session == null) {
+                job.session = job.extended
+                        ? TradeCatalogBuilder.extendedSession(server.overworld())
+                        : TradeCatalogBuilder.session(server.overworld());
+            }
+            long budgetNanos = Config.REBUILD_BUDGET_MICROS.get() * 1_000L;
+            if (!job.session.advance(budgetNanos)) {
+                setStatus(server, job.session.progressDescription());
+                return;
+            }
+            recipes = job.session.snapshot();
+        } catch (RuntimeException | LinkageError error) {
+            finishBuild(server, job, List.of(), error);
+            return;
         }
+        finishBuild(server, job, recipes, null);
     }
 
     private static int reportStatus(CommandSourceStack source) {
@@ -406,13 +366,21 @@ public final class ServerTradeEvents {
         private final CommandSourceStack source;
         private final long revision;
         private final boolean extended;
-        private volatile CompletableFuture<List<TradeRecipe>> future;
-        private final List<TradeRecipe> observed = new java.util.ArrayList<>();
+        private final boolean upgradingCache;
+        private final TradeServerCatalog preserved = new TradeServerCatalog();
+        private TradeCatalogBuilder.Session session;
 
-        private BuildJob(CommandSourceStack source, long revision, boolean extended) {
+        private BuildJob(CommandSourceStack source, long revision, boolean extended,
+                         boolean upgradingCache, List<TradeRecipe> preserved) {
             this.source = source;
             this.revision = revision;
             this.extended = extended;
+            this.upgradingCache = upgradingCache;
+            this.preserved.addAll(preserved);
+        }
+
+        private boolean savesCache() {
+            return extended || upgradingCache;
         }
     }
 }

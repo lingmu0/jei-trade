@@ -34,6 +34,8 @@ final class TradeListingResolver {
 
     static TradeRecipe resolve(Level level, VillagerTrade trade, Identifier entityType,
                                Identifier profession, List<Identifier> workstations, int merchantLevel) {
+        // A runtime subclass can implement getOffer without codec-serializable fields.
+        if (trade.getClass() != VillagerTrade.class) return null;
         try {
             var ops = RegistryOps.create(JsonOps.INSTANCE, level.registryAccess());
             JsonObject json = VillagerTrade.CODEC.encodeStart(ops, trade).getOrThrow().getAsJsonObject();
@@ -147,6 +149,7 @@ final class TradeListingResolver {
 
     /** Ensures a fallback sampler cannot locate structures or create persistent map data. */
     static VillagerTrade forSampling(Level level, VillagerTrade trade) {
+        if (trade.getClass() != VillagerTrade.class) return trade;
         var ops = RegistryOps.create(JsonOps.INSTANCE, level.registryAccess());
         JsonObject json = VillagerTrade.CODEC.encodeStart(ops, trade).getOrThrow().getAsJsonObject();
         if (!containsFunction(json, "minecraft:exploration_map")) return trade;

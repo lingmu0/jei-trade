@@ -9,7 +9,9 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.ai.village.poi.PoiType;
+import net.minecraft.world.entity.npc.villager.AbstractVillager;
 import net.minecraft.world.entity.npc.villager.VillagerDataHolder;
+import net.minecraft.world.entity.npc.villager.VillagerType;
 import net.minecraft.world.entity.npc.villager.VillagerProfession;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.EntitySpawnReason;
@@ -44,6 +46,9 @@ public final class TradeCatalogBuilder {
     private static final int NORMAL_MERCHANT_ENTITY_SAMPLES = 100;
     private static final int EXTENDED_MERCHANT_ENTITY_SAMPLES = 100;
     private static final int MAX_VARIANTS = 256;
+    private static final Identifier VILLAGER_ID = BuiltInRegistries.ENTITY_TYPE.getKey(EntityType.VILLAGER);
+    private static final Identifier WANDERER_ID = BuiltInRegistries.ENTITY_TYPE.getKey(EntityType.WANDERING_TRADER);
+
 
     private TradeCatalogBuilder() {
     }
@@ -95,6 +100,10 @@ public final class TradeCatalogBuilder {
         private final Level level;
         private final boolean extendedCustomSampling;
         private final List<ListingTask> listingTasks = new ArrayList<>();
+        private final Set<ListingKey> scheduledListings = new LinkedHashSet<>();
+        private final List<PoolProbe> poolProbes = new ArrayList<>();
+        private final List<? extends Holder<VillagerType>> villagerTypes;
+        private int poolCursor;
         private final List<EntityType<?>> entityTypes = new ArrayList<>();
         private final Map<String, TradeRecipe> exactEntries = new LinkedHashMap<>();
         private final Map<String, TradeAccumulator> sampledEntries = new LinkedHashMap<>();
@@ -108,7 +117,6 @@ public final class TradeCatalogBuilder {
             this.extendedCustomSampling = extendedCustomSampling;
             Registry<VillagerProfession> professions = level.registryAccess().lookupOrThrow(Registries.VILLAGER_PROFESSION);
             Registry<TradeSet> tradeSets = level.registryAccess().lookupOrThrow(Registries.TRADE_SET);
-            Identifier villagerId = Identifier.withDefaultNamespace("villager");
             for (VillagerProfession profession : professions) {
                 Identifier professionId = professions.getKey(profession);
                 List<Identifier> workstations = findWorkstations(level, profession);
@@ -116,19 +124,33 @@ public final class TradeCatalogBuilder {
                     TradeSet set = tradeSets.getValue(entry.getValue());
                     if (set == null) continue;
                     for (Holder<VillagerTrade> trade : set.getTrades()) {
-                        listingTasks.add(new ListingTask(trade.value(), villagerId, professionId,
-                                workstations, entry.getIntKey()));
+                        queueListing(trade.value(), VILLAGER_ID, professionId, workstations, entry.getIntKey());
                     }
                 }
             }
-            Identifier wanderingTraderId = Identifier.withDefaultNamespace("wandering_trader");
             for (var key : List.of(TradeSets.WANDERING_TRADER_BUYING,
                     TradeSets.WANDERING_TRADER_UNCOMMON, TradeSets.WANDERING_TRADER_COMMON)) {
                 TradeSet set = tradeSets.getValue(key);
                 if (set == null) continue;
                 for (Holder<VillagerTrade> trade : set.getTrades()) {
-                    listingTasks.add(new ListingTask(trade.value(), wanderingTraderId, null, List.of(), 0));
+                    queueListing(trade.value(), WANDERER_ID, null, List.of(), 0);
                 }
+            }
+
+            villagerTypes = level.registryAccess().lookupOrThrow(Registries.VILLAGER_TYPE).listElements().toList();
+            if (level instanceof ServerLevel) {
+                for (VillagerProfession profession : professions) {
+                    Identifier professionId = professions.getKey(profession);
+                    if (professionId == null || professionId.equals(VillagerProfession.NONE.identifier())
+                        || professionId.equals(VillagerProfession.NITWIT.identifier())) continue;
+                    List<Identifier> workstations = findWorkstations(level, profession);
+                    for (int tier = 1; tier <= 5; tier++) {
+                        poolProbes.add(new PoolProbe(VILLAGER_ID, professionId, workstations, tier,
+                                Math.max(1, villagerTypes.size())));
+                    }
+                }
+                poolProbes.add(new PoolProbe(WANDERER_ID, null, List.of(), 0,
+                        1));
             }
 
             for (EntityType<?> entityType : BuiltInRegistries.ENTITY_TYPE) {
@@ -146,7 +168,9 @@ public final class TradeCatalogBuilder {
             boolean advanced = false;
 
             while (hasWork() && (!advanced || System.nanoTime() < deadline)) {
-                if (listingCursor < listingTasks.size()) {
+                if (poolCursor < poolProbes.size()) {
+                    if (poolProbes.get(poolCursor).advance(this)) poolCursor++;
+                } else if (listingCursor < listingTasks.size()) {
                     if (listingTasks.get(listingCursor).advance(this)) listingCursor++;
                 } else {
                     if (merchantTask == null) merchantTask = new MerchantTask(entityTypes.get(entityCursor));
@@ -163,13 +187,38 @@ public final class TradeCatalogBuilder {
         }
 
         private boolean hasWork() {
-            return listingCursor < listingTasks.size() || entityCursor < entityTypes.size();
+            return poolCursor < poolProbes.size() || listingCursor < listingTasks.size() || entityCursor < entityTypes.size();
         }
 
         private int merchantSampleLimit() {
             return extendedCustomSampling
                     ? EXTENDED_MERCHANT_ENTITY_SAMPLES
                     : NORMAL_MERCHANT_ENTITY_SAMPLES;
+        }
+
+        private void queueListing(VillagerTrade listing, Identifier entityType,
+                                  Identifier profession, List<Identifier> workstations, int tier) {
+            if (listing != null && scheduledListings.add(new ListingKey(listing, entityType, profession, tier))) {
+                listingTasks.add(new ListingTask(listing, entityType, profession, workstations, tier));
+            }
+        }
+
+        private AbstractVillager createPreview(Identifier entityType, Identifier profession,
+                                               int tier, int sample) {
+            if (!(level instanceof ServerLevel world)) return null;
+            AbstractVillager merchant = entityType.equals(VILLAGER_ID)
+                    ? EntityType.VILLAGER.create(world, EntitySpawnReason.COMMAND)
+                    : EntityType.WANDERING_TRADER.create(world, EntitySpawnReason.COMMAND);
+            if (merchant == null) return null;
+            merchant.setPos(world.getRespawnData().pos().getBottomCenter());
+            if (merchant instanceof Villager villager) {
+                var professions = world.registryAccess().lookupOrThrow(Registries.VILLAGER_PROFESSION);
+                var data = villager.getVillagerData().withProfession(professions.get(profession).orElseThrow())
+                        .withLevel(tier);
+                if (!villagerTypes.isEmpty()) data = data.withType(villagerTypes.get(sample % villagerTypes.size()));
+                villager.setVillagerData(data);
+            }
+            return merchant;
         }
 
         private void mergeExact(TradeRecipe recipe) {
@@ -195,14 +244,17 @@ public final class TradeCatalogBuilder {
         }
 
         public int processedTasks() {
-            return listingCursor + entityCursor;
+            return poolCursor + listingCursor + entityCursor;
         }
 
         public int totalTasks() {
-            return listingTasks.size() + entityTypes.size();
+            return poolProbes.size() + listingTasks.size() + entityTypes.size();
         }
 
         public String progressDescription() {
+            if (poolCursor < poolProbes.size()) {
+                return "merchant pools " + poolCursor + "/" + poolProbes.size();
+            }
             if (listingCursor < listingTasks.size()) {
                 ListingTask task = listingTasks.get(listingCursor);
                 return "trades " + listingCursor + "/" + listingTasks.size()
@@ -220,6 +272,49 @@ public final class TradeCatalogBuilder {
                 result.merge(recipe.fingerprint(), recipe, TradeRecipe::merge);
             }
             return List.copyOf(result.values());
+        }
+    }
+
+    private record ListingKey(VillagerTrade listing, Identifier entityType,
+                              Identifier profession, int level) {}
+
+    private static final class PoolProbe {
+        private final Identifier entityType;
+        private final Identifier profession;
+        private final List<Identifier> workstations;
+        private final int tier;
+        private final int attempts;
+        private int sample;
+
+        private PoolProbe(Identifier entityType, Identifier profession,
+                          List<Identifier> workstations, int tier, int attempts) {
+            this.entityType = entityType;
+            this.profession = profession;
+            this.workstations = workstations;
+            this.tier = tier;
+            this.attempts = attempts;
+        }
+
+        private boolean advance(Session session) {
+            AbstractVillager merchant = null;
+            try {
+                merchant = session.createPreview(entityType, profession, tier, sample);
+                if (merchant == null) return true;
+                MerchantOffers offers = TradePreview.sample(merchant,
+                        candidate -> session.queueListing(candidate, entityType, profession, workstations, tier),
+                        merchant::getOffers);
+                for (MerchantOffer offer : offers) {
+                    session.acceptOffer(entityType, profession, workstations, tier, offer);
+                }
+            } catch (RuntimeException | LinkageError ex) {
+                Jei_trade.LOGGER.debug("Could not preview merchant pool {} profession {} level {}",
+                        entityType, profession, tier, ex);
+                return true;
+            } finally {
+                if (merchant != null) merchant.discard();
+                sample++;
+            }
+            return sample >= attempts;
         }
     }
 
@@ -259,31 +354,19 @@ public final class TradeCatalogBuilder {
                 }
             }
 
+            AbstractVillager merchant = null;
             try {
-                ServerLevel world = (ServerLevel) session.level;
-                Entity merchant = entityType.equals(Identifier.withDefaultNamespace("villager"))
-                        ? EntityType.VILLAGER.create(world, EntitySpawnReason.COMMAND)
-                        : EntityType.WANDERING_TRADER.create(world, EntitySpawnReason.COMMAND);
+                merchant = session.createPreview(entityType, profession, level, sample);
                 if (merchant == null) return true;
-                try {
-                    merchant.setPos(world.getRespawnData().pos().getBottomCenter());
-                    if (merchant instanceof Villager villager) {
-                        var types = world.registryAccess().lookupOrThrow(Registries.VILLAGER_TYPE).listElements().toList();
-                        var professionHolder = world.registryAccess().lookupOrThrow(Registries.VILLAGER_PROFESSION)
-                                .get(profession).orElseThrow();
-                        villager.setVillagerData(villager.getVillagerData().withProfession(professionHolder)
-                                .withLevel(level).withType(types.get(sample % types.size())));
-                    }
-                    MerchantOffer offer = samplingListing.getOffer(context(world, merchant, sample));
-                    if (offer != null) {
-                        session.acceptOffer(entityType, profession, workstations, level, offer);
-                    }
-                } finally {
-                    merchant.discard();
-                }
-            } catch (RuntimeException ex) {
+                AbstractVillager preview = merchant;
+                MerchantOffer offer = TradePreview.sample(merchant, null,
+                        () -> samplingListing.getOffer(context((ServerLevel) session.level, preview, sample)));
+                if (offer != null) session.acceptOffer(entityType, profession, workstations, level, offer);
+            } catch (RuntimeException | LinkageError ex) {
                 Jei_trade.LOGGER.debug("Could not create example trade {} level {}", profession, level, ex);
+                return true;
             } finally {
+                if (merchant != null) merchant.discard();
                 sample++;
             }
             return sample >= UNKNOWN_LISTING_SAMPLES;
